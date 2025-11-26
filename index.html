@@ -1,0 +1,335 @@
+"""
+Auto Official Letters Web App (Flask)
+
+ไฟล์นี้เป็นตัวอย่างแอป Flask แบบ runnable ที่รับข้อมูลจากผู้ใช้ (กรอกครั้งเดียว)
+และสร้างเอกสารราชการ 3 แบบ (บันทึกข้อความ, หนังสือถึงหน่วยงานรัฐ, หนังสือถึงเอกชน)
+เป็นไฟล์ .docx ให้ดาวน์โหลดได้ทันที
+
+ข้อกำหนดก่อนรัน:
+- ติดตั้ง Python 3.8+
+- ติดตั้ง dependencies: pip install -r requirements.txt
+
+ไฟล์ requirements.txt ที่ต้องติดตั้ง:
+flask
+python-docx
+
+(ถ้าต้องการแปลงเป็น PDF เพิ่ม: docx2pdf หรือ unoconv + LibreOffice)
+
+วิธีรัน:
+$ python auto_official_letters_flask.py
+แล้วเปิดเว็บเบราว์เซอร์ที่ http://127.0.0.1:5000
+
+หมายเหตุ: ฟอนต์สารบรรณ (TH Sarabun New) ควรติดตั้งในระบบเพื่อให้ไฟล์ .docx แสดงผลถูกต้อง
+
+"""
+from flask import Flask, render_template, request, send_file, redirect, url_for, flash
+from io import BytesIO
+from datetime import datetime
+import os
+from docx import Document
+from docx.shared import Pt
+from docx.oxml.ns import qn
+
+app = Flask(__name__)
+app.secret_key = 'change-this-secret'
+
+# On first run: create templates folder and HTML templates if not exist
+HTML_DIR = os.path.join(os.path.dirname(__file__), 'templates')
+if not os.path.exists(HTML_DIR):
+    os.makedirs(HTML_DIR)
+
+INDEX_HTML = '''<!doctype html>
+<html lang="th">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>ระบบสร้างหนังสือราชการอัตโนมัติ</title>
+    <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.2/dist/css/bootstrap.min.css" rel="stylesheet">
+  </head>
+  <body class="bg-light">
+    <div class="container py-5">
+      <h1 class="mb-4">ระบบสร้างหนังสือราชการอัตโนมัติ</h1>
+      <form method="post" action="/generate">
+        <div class="mb-3">
+          <label class="form-label">ชื่อกิจกรรม</label>
+          <input class="form-control" name="activity_name" value="กีฬาสีสามัคคีสัมพันธ์ ครั้งที่ 15" required>
+        </div>
+        <div class="mb-3">
+          <label class="form-label">ช่วงวัน/เวลา (เช่น: 1-3 กุมภาพันธ์ 2569)</label>
+          <input class="form-control" name="date_range" value="1-3 กุมภาพันธ์ 2569" required>
+        </div>
+        <div class="mb-3">
+          <label class="form-label">สถานที่จัดกิจกรรม</label>
+          <input class="form-control" name="venue" value="สนามกีฬากลางเทศบาลเมืองพัฒนา" required>
+        </div>
+        <div class="mb-3">
+          <label class="form-label">ผู้รับผิดชอบหลัก (ชื่อ-สกุล ตำแหน่ง)</label>
+          <input class="form-control" name="responsible_person" value="นายสมชาย ใจงาม, ครูประจำชั้น" required>
+        </div>
+        <div class="mb-3">
+          <label class="form-label">วงเงินงบประมาณที่ต้องการ (ตัวเลข)</label>
+          <input class="form-control" name="budget" value="50000" required>
+        </div>
+        <div class="mb-3">
+          <label class="form-label">ชื่อผู้อำนวยการ (สำหรับบันทึกข้อความ)</label>
+          <input class="form-control" name="director_name" value="นายทวีศักดิ์ ใจดี" required>
+        </div>
+
+        <hr>
+        <h5>ข้อความเพิ่มเติมเฉพาะเอกสาร (Custom Text)</h5>
+        <div class="mb-3">
+          <label class="form-label">บันทึกข้อความ (เนื้อหาเพิ่มเติม)</label>
+          <textarea class="form-control" name="custom_internal" rows="2">รายละเอียดงบประมาณและเหตุผลการขอเบิกตามแนบท้าย</textarea>
+        </div>
+        <div class="mb-3">
+          <label class="form-label">หนังสือถึงหน่วยงานรัฐ (เพิ่มเติมและเงื่อนไข)</label>
+          <textarea class="form-control" name="custom_gov" rows="2">ขอความอนุเคราะห์ด้านการอำนวยความสะดวกและการรักษาความปลอดภัย</textarea>
+        </div>
+        <div class="mb-3">
+          <label class="form-label">หนังสือถึงภาคเอกชน (รายการของที่ขอ หรือข้อเสนอ)</label>
+          <textarea class="form-control" name="custom_private" rows="2">ขอรับการสนับสนุนเครื่องดื่ม/ถ้วยรางวัล/เงินสนับสนุน พร้อมการประชาสัมพันธ์</textarea>
+        </div>
+
+        <div class="mb-3">
+          <label class="form-label">ชื่อบริษัท (สำหรับจดหมายถึงเอกชน)</label>
+          <input class="form-control" name="company_name" value="บริษัท ตัวอย่าง จำกัด">
+        </div>
+
+        <div class="mb-3">
+          <label class="form-label">ฟอร์แมตเอกสารที่ต้องการสร้าง</label>
+          <div class="form-check">
+            <input class="form-check-input" type="checkbox" value="internal" id="chk1" name="doc_types" checked>
+            <label class="form-check-label" for="chk1">บันทึกข้อความ (ภายใน)</label>
+          </div>
+          <div class="form-check">
+            <input class="form-check-input" type="checkbox" value="gov" id="chk2" name="doc_types">
+            <label class="form-check-label" for="chk2">หนังสือถึงหน่วยงานรัฐ</label>
+          </div>
+          <div class="form-check">
+            <input class="form-check-input" type="checkbox" value="private" id="chk3" name="doc_types">
+            <label class="form-check-label" for="chk3">หนังสือถึงภาคเอกชน</label>
+          </div>
+        </div>
+
+        <button class="btn btn-primary" type="submit">สร้างเอกสาร (Generate .docx)</button>
+      </form>
+
+      <hr>
+      <p class="text-muted mt-3">หมายเหตุ: ฟอนต์ "TH Sarabun New" แนะนำให้ติดตั้งในระบบเพื่อให้แสดงผลตามระเบียบงานสารบรรณ</p>
+    </div>
+  </body>
+</html>
+'''
+
+RESULT_HTML = '''<!doctype html>
+<html lang="th">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>สร้างเอกสารเสร็จแล้ว</title>
+    <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.2/dist/css/bootstrap.min.css" rel="stylesheet">
+  </head>
+  <body class="bg-light">
+    <div class="container py-5">
+      <h1 class="mb-4">สร้างเอกสารเสร็จแล้ว</h1>
+      <p>ดาวน์โหลดเอกสารที่สร้างได้ด้านล่าง</p>
+      <ul>
+        {% for f in files %}
+        <li><a href="{{ url_for('download', filename=f) }}">{{ f }}</a></li>
+        {% endfor %}
+      </ul>
+      <a class="btn btn-secondary" href="/">กลับ</a>
+    </div>
+  </body>
+</html>
+'''
+
+# Write templates if not exist
+index_path = os.path.join(HTML_DIR, 'index.html')
+if not os.path.exists(index_path):
+    with open(index_path, 'w', encoding='utf-8') as fh:
+        fh.write(INDEX_HTML)
+
+result_path = os.path.join(HTML_DIR, 'result.html')
+if not os.path.exists(result_path):
+    with open(result_path, 'w', encoding='utf-8') as fh:
+        fh.write(RESULT_HTML)
+
+# Ensure output directory
+OUTPUT_DIR = os.path.join(os.path.dirname(__file__), 'generated')
+if not os.path.exists(OUTPUT_DIR):
+    os.makedirs(OUTPUT_DIR)
+
+# Helper to set default paragraph style (Thai government document style suggestions)
+def set_paragraph_font(run, name='TH Sarabun New', size=16, bold=False):
+    # name: font name; size: in points
+    r = run
+    r.font.name = name
+    # for east asia fonts
+    r._element.rPr.rFonts.set(qn('w:eastAsia'), name)
+    r.font.size = Pt(size)
+    r.font.bold = bold
+
+
+def build_internal_doc(data):
+    doc = Document()
+    style = doc.styles['Normal']
+    style.font.name = 'TH Sarabun New'
+    style._element.rPr.rFonts.set(qn('w:eastAsia'), 'TH Sarabun New')
+    style.font.size = Pt(16)
+
+    doc.add_paragraph('บันทึกข้อความ', style=None).runs[0].font.size = Pt(18)
+
+    doc.add_paragraph('ส่วน/ฝ่าย ..............................................')
+    doc.add_paragraph('ที่ .........................................................')
+    doc.add_paragraph('วันที่ ..................................................')
+    doc.add_paragraph('\nเรื่อง ขออนุมัติโครงการและขอเบิกงบประมาณในการจัดกิจกรรม ' + data['activity_name'])
+    doc.add_paragraph('\nเรียน ผู้อำนวยการโรงเรียน ' + data['director_name'])
+
+    p = doc.add_paragraph()
+    r = p.add_run('ด้วย โรงเรียนไทยพัฒนา มีความประสงค์จะจัดกิจกรรม ')
+    set_paragraph_font(r)
+    r = p.add_run(data['activity_name'] + ' ระหว่างวันที่ ' + data['date_range'] + ' ณ ' + data['venue'] + ' โดยมีผู้รับผิดชอบหลักคือ ' + data['responsible_person'] + ' เพื่อส่งเสริมความสามัคคีและพัฒนาทักษะสังคมของนักเรียน')
+    set_paragraph_font(r)
+
+    doc.add_paragraph('\nดังนั้น จึงขออนุมัติโครงการและขอเบิกงบประมาณจำนวน {} บาท'.format(data['budget']))
+    if data.get('custom_internal'):
+        doc.add_paragraph('\n' + data['custom_internal'])
+
+    doc.add_paragraph('\nจึงเรียนมาเพื่อโปรดพิจารณาอนุมัติ')
+    doc.add_paragraph('\nลงชื่อ _________________________')
+    doc.add_paragraph('( {} )'.format(data['responsible_person']))
+    doc.add_paragraph('ตำแหน่ง: ผู้รับผิดชอบโครงการ')
+
+    return doc
+
+
+def build_gov_doc(data):
+    doc = Document()
+    style = doc.styles['Normal']
+    style.font.name = 'TH Sarabun New'
+    style._element.rPr.rFonts.set(qn('w:eastAsia'), 'TH Sarabun New')
+    style.font.size = Pt(16)
+
+    doc.add_paragraph('โรงเรียนไทยพัฒนา')
+    doc.add_paragraph('ที่อยู่ ...................................')
+    doc.add_paragraph('\nวันที่ ' + datetime.now().strftime('%d %B %Y'))
+    doc.add_paragraph('\nเรื่อง ขออนุญาตใช้สถานที่จัดกิจกรรม ' + data['activity_name'])
+    doc.add_paragraph('\nเรียน นายกเทศมนตรีเมืองพัฒนา')
+
+    p = doc.add_paragraph()
+    r = p.add_run('ด้วยโรงเรียนไทยพัฒนา มีความประสงค์จัดกิจกรรม ')
+    set_paragraph_font(r)
+    r = p.add_run(data['activity_name'] + ' ระหว่างวันที่ ' + data['date_range'] + ' ณ ' + data['venue'] + ' เพื่อส่งเสริมสุขภาพและความสามัคคีของนักเรียน จึงใคร่ขออนุญาตใช้สถานที่ดังกล่าวเป็นการชั่วคราวในช่วงเวลาดังกล่าว และขอความกรุณาทางเทศบาลพิจารณาอนุเคราะห์เรื่องความสะดวก/การอำนวยความปลอดภัยที่จำเป็น')
+    set_paragraph_font(r)
+
+    if data.get('custom_gov'):
+        doc.add_paragraph('\n' + data['custom_gov'])
+
+    doc.add_paragraph('\nจึงเรียนมาเพื่อโปรดพิจารณาและอนุเคราะห์')
+    doc.add_paragraph('\nขอแสดงความนับถือ')
+    doc.add_paragraph('\n(ลงชื่อ) ......................................')
+    doc.add_paragraph('( {} )'.format(data['responsible_person']))
+    doc.add_paragraph('ตำแหน่ง: ผู้รับผิดชอบโครงการ')
+    doc.add_paragraph('โทรศัพท์: ..................................')
+
+    return doc
+
+
+def build_private_doc(data):
+    doc = Document()
+    style = doc.styles['Normal']
+    style.font.name = 'TH Sarabun New'
+    style._element.rPr.rFonts.set(qn('w:eastAsia'), 'TH Sarabun New')
+    style.font.size = Pt(16)
+
+    doc.add_paragraph('โรงเรียนไทยพัฒนา')
+    doc.add_paragraph('ที่อยู่ ...................................')
+    doc.add_paragraph('\nวันที่ ' + datetime.now().strftime('%d %B %Y'))
+    doc.add_paragraph('\nเรื่อง ขอความอนุเคราะห์สนับสนุนงบประมาณ/สิ่งของ เพื่อจัดกิจกรรม ' + data['activity_name'])
+
+    rec = 'เรียน ผู้จัดการบริษัท/ห้างร้าน ' + (data.get('company_name') or '')
+    doc.add_paragraph('\n' + rec)
+
+    p = doc.add_paragraph()
+    r = p.add_run('ด้วยโรงเรียนไทยพัฒนา จะจัดกิจกรรม ')
+    set_paragraph_font(r)
+    r = p.add_run(data['activity_name'] + ' ระหว่างวันที่ ' + data['date_range'] + ' ณ ' + data['venue'] + ' เพื่อส่งเสริมความสามัคคีและพัฒนาศักยภาพของนักเรียนในพื้นที่ ทางโรงเรียนขอความอนุเคราะห์จากบริษัท/ห้างร้านท่านในการสนับสนุนงบประมาณหรือสิ่งของที่จำเป็น เช่น (ระบุรายการที่ต้องการ)')
+    set_paragraph_font(r)
+
+    if data.get('custom_private'):
+        doc.add_paragraph('\n' + data['custom_private'])
+
+    doc.add_paragraph('\nหากท่านประสงค์จะสนับสนุน ทางโรงเรียนพร้อมจัดทำหนังสือรับรองและประชาสัมพันธ์ผู้สนับสนุนในวันจัดงาน ขอขอบพระคุณเป็นอย่างสูงสำหรับการพิจารณา')
+    doc.add_paragraph('\nขอแสดงความนับถือ')
+    doc.add_paragraph('\n(ลงชื่อ) ......................................')
+    doc.add_paragraph('( {} )'.format(data['responsible_person']))
+    doc.add_paragraph('ตำแหน่ง: ผู้รับผิดชอบโครงการ')
+    doc.add_paragraph('โทรศัพท์: ..................................')
+
+    return doc
+
+
+@app.route('/')
+def index():
+    return render_template('index.html')
+
+
+@app.route('/generate', methods=['POST'])
+def generate():
+    form = request.form
+    data = {
+        'activity_name': form.get('activity_name', '').strip(),
+        'date_range': form.get('date_range', '').strip(),
+        'venue': form.get('venue', '').strip(),
+        'responsible_person': form.get('responsible_person', '').strip(),
+        'budget': form.get('budget', '').strip(),
+        'director_name': form.get('director_name', '').strip(),
+        'custom_internal': form.get('custom_internal', '').strip(),
+        'custom_gov': form.get('custom_gov', '').strip(),
+        'custom_private': form.get('custom_private', '').strip(),
+        'company_name': form.get('company_name', '').strip(),
+    }
+
+    doc_types = request.form.getlist('doc_types')
+    if not doc_types:
+        flash('กรุณาเลือกชนิดเอกสารที่ต้องการสร้างอย่างน้อย 1 แบบ')
+        return redirect(url_for('index'))
+
+    filenames = []
+    # generate docs in-memory and save to generated/ folder
+    if 'internal' in doc_types:
+        doc = build_internal_doc(data)
+        fname = f"บันทึกข้อความ_{data['activity_name'].replace(' ','_')}.docx"
+        path = os.path.join(OUTPUT_DIR, fname)
+        doc.save(path)
+        filenames.append(fname)
+
+    if 'gov' in doc_types:
+        doc = build_gov_doc(data)
+        fname = f"หนังสือ_หน่วยงานรัฐ_{data['activity_name'].replace(' ','_')}.docx"
+        path = os.path.join(OUTPUT_DIR, fname)
+        doc.save(path)
+        filenames.append(fname)
+
+    if 'private' in doc_types:
+        doc = build_private_doc(data)
+        fname = f"หนังสือ_เอกชน_{data['activity_name'].replace(' ','_')}.docx"
+        path = os.path.join(OUTPUT_DIR, fname)
+        doc.save(path)
+        filenames.append(fname)
+
+    return render_template('result.html', files=filenames)
+
+
+@app.route('/download/<path:filename>')
+def download(filename):
+    path = os.path.join(OUTPUT_DIR, filename)
+    if not os.path.exists(path):
+        flash('ไม่พบไฟล์ที่ต้องการดาวน์โหลด')
+        return redirect(url_for('index'))
+    return send_file(path, as_attachment=True)
+
+
+if __name__ == '__main__':
+    app.run(debug=True)
