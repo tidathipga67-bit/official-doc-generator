@@ -1,1 +1,0 @@
-# official-doc-generator
